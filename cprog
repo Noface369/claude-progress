@@ -1,0 +1,457 @@
+#!/usr/bin/python3
+"""cprog: Claude Code's progress reports for the Claude Progress menu bar app.
+
+Claude runs these from Bash while it works:
+  cprog start "Landing page" "design~10" "build~20" "deploy~5"   plan a job (step~minutes)
+  cprog done                     current step finished, next one starts
+  cprog note "running tests"     what is happening right now
+  cprog pct 40                   progress inside the current step
+  cprog watch LOG [--frames A-B] follow a render log and move the bar by itself
+  cprog bg                       current step runs in the background (don't flag "needs you")
+  cprog ask "pick a colour"      waiting on you for something specific
+  cprog add "fix notes~15" ...   more steps (reopens a finished job)
+  cprog finish                   everything done
+  cprog resume "Landing page"    continue a job in a new chat
+  cprog list | rm NAME | clear
+Hooks in ~/.claude/settings.json call `cprog hook prompt` and `cprog hook stop`.
+Data: ~/.claude-progress/projects/*.json (one per job) + history.jsonl (how long steps really took).
+"""
+import fcntl
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+
+HOME = os.environ.get("CPROG_HOME") or os.path.expanduser("~/.claude-progress")
+PROJ = os.path.join(HOME, "projects")
+HIST = os.path.join(HOME, "history.jsonl")
+LOCK = os.path.join(HOME, ".lock")
+NEEDS_YOU_AFTER = 180  # seconds of work before a stop sends a "needs you" alert
+
+
+def now():
+    return time.time()
+
+
+class Locked:
+    def __enter__(self):
+        os.makedirs(PROJ, exist_ok=True)
+        self.f = open(LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def path(pid):
+    return os.path.join(PROJ, pid + ".json")
+
+
+def load(pid):
+    try:
+        with open(path(pid)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def load_all():
+    if not os.path.isdir(PROJ):
+        return []
+    out = []
+    for fn in os.listdir(PROJ):
+        if fn.endswith(".json"):
+            p = load(fn[:-5])
+            if p:
+                out.append(p)
+    return out
+
+
+def save(p):
+    p["updated"] = now()
+    tmp = path(p["id"]) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(p, f, indent=1)
+    os.replace(tmp, path(p["id"]))
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "job"
+
+
+def key(name):
+    m = re.match(r"[a-z]+", name.lower())
+    return m.group(0) if m else name.lower()
+
+
+def history():
+    out = []
+    try:
+        with open(HIST) as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def factor_for(k, hist):
+    """How far off Claude's guesses have been: actual / guessed, same kind of step first."""
+    same = [h["actual"] / h["est"] for h in hist if h.get("key") == k and h.get("est")][-8:]
+    if len(same) >= 2:
+        f = statistics.median(same)
+    else:
+        every = [h["actual"] / h["est"] for h in hist if h.get("est")][-30:]
+        f = statistics.median(every) if len(every) >= 3 else 1.0
+    return min(max(f, 0.4), 3.0)
+
+
+def parse_step(spec, hist):
+    m = re.match(r"^(.*?)\s*~\s*(\d+(?:\.\d+)?)\s*(m|min|h)?\s*$", spec)
+    if m:
+        name, est = m.group(1).strip(), float(m.group(2)) * (60 if m.group(3) == "h" else 1)
+    else:
+        name, est = spec.strip(), None
+    k = key(name)
+    if est:
+        adj = est * factor_for(k, hist)
+    else:
+        past = [h["actual"] for h in hist if h.get("key") == k][-8:]
+        adj = statistics.median(past) if past else 10.0
+    return {"name": name, "key": k, "est": est, "adj": round(adj, 1), "status": "todo",
+            "started": None, "ended": None, "paused": 0.0, "pct": None}
+
+
+def active(p):
+    for i, s in enumerate(p["steps"]):
+        if s["status"] == "active":
+            return i
+    return None
+
+
+def activate(s):
+    s.update(status="active", started=now(), ended=None, paused=0.0, pct=None)
+
+
+def alert(p, kind, text):
+    p["alert"] = {"seq": now(), "kind": kind, "text": text}
+
+
+def resume(p):
+    """Claude is working on it again: stop the waiting clock."""
+    if p["state"] == "waiting":
+        i = active(p)
+        if i is not None:
+            p["steps"][i]["paused"] += now() - (p.get("waiting_since") or now())
+        p["state"] = "working"
+        p["waiting_since"] = None
+        p["ask"] = None
+        p["last_resume"] = now()
+
+
+def finish_step(p, i):
+    s = p["steps"][i]
+    s.update(status="done", ended=now(), pct=None)
+    actual = (s["ended"] - (s["started"] or s["ended"]) - s["paused"]) / 60
+    if actual >= 0.1:
+        with open(HIST, "a") as f:
+            f.write(json.dumps({"key": s["key"], "name": s["name"], "est": s["est"], "adj": s["adj"],
+                                "actual": round(actual, 2), "ts": now(), "job": p["name"]}) + "\n")
+
+
+def advance(p):
+    nxt = next((s for s in p["steps"] if s["status"] == "todo"), None)
+    p["bg"] = False
+    if nxt:
+        activate(nxt)
+    else:
+        p["state"] = "done"
+        p["finished"] = now()
+        alert(p, "done", p["name"] + " is finished")
+
+
+def find(name=None, allow_done=False):
+    ps = load_all()
+    if name:
+        n, sl = name.lower(), slug(name)
+        cands = [p for p in ps if p["id"] == name or p["name"].lower() == n]
+        cands = cands or [p for p in ps if p["id"].startswith(sl) or n in p["name"].lower()]
+    else:
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        cands = [p for p in ps if sid and p.get("session") == sid]
+    cands.sort(key=lambda p: (p["state"] != "done", p["updated"]), reverse=True)
+    if not cands or (cands[0]["state"] == "done" and not allow_done):
+        where = '"%s"' % name if name else "this chat"
+        sys.exit('cprog: no open job for %s. Start one with cprog start, or cprog resume "Name".' % where)
+    return cands[0]
+
+
+def summary(p):
+    done = sum(1 for s in p["steps"] if s["status"] == "done")
+    i = active(p)
+    line = "%s: %d/%d steps done" % (p["name"], done, len(p["steps"]))
+    if p["state"] == "done":
+        return line + ", finished"
+    if i is not None:
+        s = p["steps"][i]
+        line += ", now: " + s["name"] + (" %d%%" % s["pct"] if s["pct"] is not None else "")
+    if p["state"] == "waiting":
+        line += " (waiting on you%s)" % (": " + p["ask"] if p.get("ask") else "")
+    return line
+
+
+# ---- commands -------------------------------------------------------------
+
+def cmd_start(args):
+    if len(args) < 2:
+        sys.exit('usage: cprog start "Job name" "step~min" "step~min" ...')
+    name, specs = args[0], args[1:]
+    hist = history()
+    for old in load_all():  # a re-plan of the same job replaces the open one
+        if old["name"].lower() == name.lower() and old["state"] != "done":
+            os.remove(path(old["id"]))
+    p = {"id": slug(name) + "-" + time.strftime("%m%d%H%M%S"), "name": name,
+         "session": os.environ.get("CLAUDE_CODE_SESSION_ID"), "cwd": os.getcwd(),
+         "created": now(), "updated": now(), "state": "working", "bg": False, "note": "",
+         "ask": None, "waiting_since": None, "last_resume": now(), "finished": None,
+         "alert": None, "steps": [parse_step(s, hist) for s in specs]}
+    activate(p["steps"][0])
+    save(p)
+    print(summary(p))
+
+
+def cmd_done(args):
+    p = find()
+    resume(p)
+    i = active(p)
+    if i is not None:
+        finish_step(p, i)
+    p["note"] = " ".join(args)
+    advance(p)
+    save(p)
+    print(summary(p))
+
+
+def cmd_finish(args):
+    p = find(args[0] if args else None)
+    resume(p)
+    i = active(p)
+    if i is not None:
+        finish_step(p, i)
+    for s in p["steps"]:
+        if s["status"] != "done":
+            s.update(status="done", ended=now(), skipped=True)
+    p["note"] = ""
+    advance(p)
+    save(p)
+    print(summary(p))
+
+
+def cmd_note(args):
+    p = find()
+    resume(p)
+    p["note"] = " ".join(args)
+    save(p)
+    print(summary(p))
+
+
+def cmd_pct(args):
+    if not args:
+        sys.exit("usage: cprog pct 40 [note]")
+    p = find()
+    resume(p)
+    i = active(p)
+    if i is not None:
+        p["steps"][i]["pct"] = min(max(float(args[0]), 0), 99.5)
+    if len(args) > 1:
+        p["note"] = " ".join(args[1:])
+    save(p)
+    print(summary(p))
+
+
+def cmd_bg(args):
+    p = find()
+    resume(p)
+    p["bg"] = True
+    if args:
+        p["note"] = " ".join(args)
+    save(p)
+    print(summary(p) + " (running in the background)")
+
+
+def cmd_ask(args):
+    p = find()
+    p["state"] = "waiting"
+    p["waiting_since"] = p.get("waiting_since") or now()
+    p["ask"] = " ".join(args) or None
+    alert(p, "needs_you", p["ask"] or "Waiting on you")
+    save(p)
+    print(summary(p))
+
+
+def cmd_add(args):
+    if not args:
+        sys.exit('usage: cprog add "step~min" ...')
+    p = find(allow_done=True)
+    hist = history()
+    new = [parse_step(s, hist) for s in args]
+    if p["state"] == "done":  # notes after delivery: reopen the job
+        p["steps"] += new
+        p.update(state="working", finished=None, last_resume=now(), alert=None)
+        activate(new[0])
+    else:
+        resume(p)
+        i = active(p)
+        at = len(p["steps"]) if i is None else i + 1
+        p["steps"][at:at] = new
+    save(p)
+    print(summary(p))
+
+
+def cmd_resume(args):
+    if not args:
+        sys.exit('usage: cprog resume "Job name"')
+    p = find(args[0], allow_done=True)
+    p["session"] = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    resume(p)
+    save(p)
+    print(summary(p))
+
+
+def cmd_list(args):
+    ps = sorted(load_all(), key=lambda p: p["updated"], reverse=True)
+    if not ps:
+        print("No jobs.")
+    for p in ps:
+        print(summary(p))
+
+
+def cmd_rm(args):
+    p = find(args[0] if args else None, allow_done=True)
+    os.remove(path(p["id"]))
+    print("Removed " + p["name"])
+
+
+def cmd_clear(args):
+    n = 0
+    for p in load_all():
+        if p["state"] == "done":
+            os.remove(path(p["id"]))
+            n += 1
+    print("Cleared %d finished job(s)" % n)
+
+
+def cmd_watch(args):
+    if not args:
+        sys.exit("usage: cprog watch LOGFILE [--frames START-END]")
+    frames = ""
+    if "--frames" in args:
+        frames = args[args.index("--frames") + 1]
+    p = find()
+    resume(p)
+    i = active(p)
+    if i is None:
+        sys.exit("cprog: no step is running")
+    p["bg"] = True
+    save(p)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "_watch", p["id"], str(i),
+                      os.path.abspath(args[0]), frames],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    print(summary(p) + " (watching %s)" % os.path.basename(args[0]))
+
+
+def log_pct(text, frames):
+    if frames:
+        a, b = (int(x) for x in frames.split("-"))
+        hits = re.findall(r"Fra:\s*(\d+)", text)
+        return (int(hits[-1]) - a) / max(b - a + 1, 1) * 100 if hits else None
+    best, pos = None, -1
+    for m in re.finditer(r"(\d+)\s*/\s*(\d+)", text):
+        n, d = int(m.group(1)), int(m.group(2))
+        if 0 < d and n <= d and m.start() > pos:
+            best, pos = n / d * 100, m.start()
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", text):
+        if m.start() > pos and float(m.group(1)) <= 100:
+            best, pos = float(m.group(1)), m.start()
+    return best
+
+
+def cmd__watch(args):
+    pid, idx, log, frames = args[0], int(args[1]), args[2], args[3] if len(args) > 3 else ""
+    last_size, quiet_since = -1, now()
+    while True:
+        time.sleep(3)
+        p = load(pid)
+        if not p or p["state"] == "done" or active(p) != idx:
+            return
+        try:
+            size = os.path.getsize(log)
+        except OSError:
+            size = -1
+        if size == last_size:
+            if now() - quiet_since > 900:  # log silent for 15 minutes: stop watching
+                return
+            continue
+        last_size, quiet_since = size, now()
+        try:
+            with open(log, "rb") as f:
+                f.seek(max(size - 65536, 0))
+                text = f.read().decode("utf-8", "ignore").replace("\r", "\n")
+        except OSError:
+            continue
+        pct = log_pct(text, frames)
+        if pct is None:
+            continue
+        with Locked():
+            p = load(pid)
+            if p and active(p) == idx:
+                p["steps"][idx]["pct"] = round(min(max(pct, 0), 99.5), 1)
+                save(p)
+
+
+def cmd_hook(args):
+    """Called by Claude Code: `prompt` = you sent a message, `stop` = Claude finished its turn."""
+    kind = args[0] if args else ""
+    try:
+        sid = json.load(sys.stdin).get("session_id")
+    except ValueError:
+        sid = None
+    if not sid or not os.path.isdir(PROJ):
+        return
+    with Locked():
+        for p in load_all():
+            if p.get("session") != sid or p["state"] == "done":
+                continue
+            if kind == "prompt" and p["state"] == "waiting":
+                resume(p)
+                save(p)
+            elif kind == "stop" and p["state"] == "working" and not p.get("bg"):
+                p["state"] = "waiting"
+                p["waiting_since"] = now()
+                if now() - (p.get("last_resume") or 0) >= NEEDS_YOU_AFTER:
+                    alert(p, "needs_you", "Claude stopped and is waiting on you")
+                save(p)
+
+
+COMMANDS = {"start": cmd_start, "done": cmd_done, "finish": cmd_finish, "note": cmd_note,
+            "pct": cmd_pct, "bg": cmd_bg, "ask": cmd_ask, "add": cmd_add, "resume": cmd_resume,
+            "list": cmd_list, "rm": cmd_rm, "clear": cmd_clear, "watch": cmd_watch,
+            "_watch": cmd__watch, "hook": cmd_hook}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        sys.exit(__doc__)
+    if sys.argv[1] in ("hook", "_watch", "list"):
+        COMMANDS[sys.argv[1]](sys.argv[2:])
+    else:
+        with Locked():
+            COMMANDS[sys.argv[1]](sys.argv[2:])
